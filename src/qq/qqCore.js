@@ -1,4 +1,4 @@
-// QQ 桥接（支持 QQ 官方机器人 + NapCat / OneBot v11 HTTP 与反向 WebSocket 直连单聊）
+// QQ 桥接（支持 QQ 官方机器人 + NapCat / OneBot v11 直连单聊）
 import { ImessageBridgeCore } from '../imessage/imessageCore.js';
 import { now } from '../chatbridge/baseCore.js';
 import { bytesToB64 } from '../wechat/ilinkClient.js';
@@ -6,6 +6,13 @@ import {
     fetchAccessToken, qqCall, qqVerify, qqValidationReply, parseC2c, isPassiveExpired,
     FileType, PASSIVE_WINDOW_MS, PASSIVE_MAX,
 } from './qqApi.js';
+
+// ==================== 气泡分段发送停顿配置 ====================
+const BUBBLE_MIN_DELAY_MS = 1800; // 两条气泡之间最短停顿（毫秒）
+const BUBBLE_MAX_DELAY_MS = 4500; // 两条气泡之间最长停顿（毫秒）
+const BUBBLE_CHAR_DELAY_MS = 110; // 按字数增加的打字停顿（毫秒/字）
+const BUBBLE_JITTER_MS = 600;     // 随机浮动毫秒数（防固定频率风控）
+// ==============================================================
 
 const randomToken = () => Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) => b.toString(16).padStart(2, '0')).join('');
 const randomCode = () => String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
@@ -39,53 +46,38 @@ export class QqBridgeCore extends ImessageBridgeCore {
         super(storage, env, hooks, { prefix: '/qq', label: 'QQ', logPrefix: 'qq' });
         this._napcatCollector = [];
         this._napcatTurn = 0;
-        this._wsClients = new Set();
+        this._lastBubbleAt = 0;
+        this._bubbleChain = Promise.resolve();
     }
 
-    async attachWs(token, ws) {
-        const acc = await this.s.get('acc');
-        if (!acc || token !== acc.hookToken) {
-            try { ws.close(1008, 'invalid token'); } catch {}
-            return;
-        }
-        this._wsClients.add(ws);
-        ws.addEventListener('message', async (ev) => {
-            try {
-                const raw = typeof ev.data === 'string' ? ev.data : new TextDecoder().decode(ev.data);
-                const data = JSON.parse(raw);
-                if (!data?.post_type || data.post_type === 'meta_event') return;
-                const r = await this.webhook(token, {}, raw);
-                if (r?.json?.reply) {
-                    const uid = data?.user_id || data?.sender?.user_id || (await this.s.get('acc'))?.userOpenid;
-                    if (uid) this._sendWs(uid, r.json.reply);
-                }
-            } catch {}
-        });
-        const clean = () => this._wsClients.delete(ws);
-        ws.addEventListener('close', clean);
-        ws.addEventListener('error', clean);
-    }
-
-    _sendWs(userId, message) {
-        if (!this._wsClients || !this._wsClients.size || !userId || !message) return false;
-        const payload = JSON.stringify({
-            action: 'send_private_msg',
-            params: {
-                user_id: Number(userId) || userId,
-                message: String(message),
-            },
-            echo: `qq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        });
-        let sent = false;
-        for (const ws of [...this._wsClients]) {
-            try {
-                ws.send(payload);
-                sent = true;
-            } catch {
-                this._wsClients.delete(ws);
+    async _waitBubbleDelay(text = '') {
+        const nowTs = now();
+        if (this._lastBubbleAt > 0 && nowTs - this._lastBubbleAt < 20000) {
+            const len = String(text || '').length;
+            const baseDelay = Math.min(
+                BUBBLE_MAX_DELAY_MS,
+                Math.max(BUBBLE_MIN_DELAY_MS, BUBBLE_MIN_DELAY_MS + len * BUBBLE_CHAR_DELAY_MS)
+            );
+            const jitter = Math.floor(Math.random() * BUBBLE_JITTER_MS);
+            const waitMs = baseDelay + jitter - (nowTs - this._lastBubbleAt);
+            if (waitMs > 0) {
+                await new Promise((r) => setTimeout(r, waitMs));
             }
         }
-        return sent;
+        this._lastBubbleAt = now();
+    }
+
+    _enqueueBubble(text, taskFn) {
+        const run = async () => {
+            await this._waitBubbleDelay(text);
+            try {
+                return await taskFn();
+            } finally {
+                this._lastBubbleAt = now();
+            }
+        };
+        this._bubbleChain = (this._bubbleChain || Promise.resolve()).then(run, run);
+        return this._bubbleChain;
     }
 
     async handleChannel(method, path, query, body) {
@@ -162,10 +154,7 @@ export class QqBridgeCore extends ImessageBridgeCore {
 
     async sendTest() {
         const acc = await this.s.get('acc');
-        if (acc?.isNapcat && acc?.userOpenid) {
-            this._sendWs(acc.userOpenid, '糯叽机已连接 QQ。直接回这条消息就能和角色聊天，发「/切换」换角色。');
-            return { json: { ok: true } };
-        }
+        if (acc?.isNapcat && acc?.userOpenid) return { json: { ok: true } };
         const opened = await this.openChannel();
         if (!opened?.chan) return { status: 400, json: { ok: false, error: opened?.reason || 'not set up' } };
         try {
@@ -195,11 +184,10 @@ export class QqBridgeCore extends ImessageBridgeCore {
         if (acc.isNapcat) {
             const pushNapcat = async (text) => {
                 if (!text) return { ok: true };
-                const sentByWs = self._sendWs(acc.userOpenid, String(text));
-                if (!sentByWs) {
-                    self._napcatCollector.push(String(text));
-                    const httpUrl = self.env?.NAPCAT_HTTP_URL;
-                    if (httpUrl && !/127\.0\.0\.1|localhost/i.test(httpUrl)) {
+                self._napcatCollector.push(String(text));
+                const httpUrl = self.env?.NAPCAT_HTTP_URL;
+                if (httpUrl && !/127\.0\.0\.1|localhost/i.test(httpUrl)) {
+                    await self._enqueueBubble(text, async () => {
                         const headers = { 'Content-Type': 'application/json' };
                         if (self.env?.NAPCAT_TOKEN) headers['Authorization'] = `Bearer ${self.env.NAPCAT_TOKEN}`;
                         await fetch(`${String(httpUrl).replace(/\/+$/, '')}/send_private_msg`, {
@@ -207,7 +195,7 @@ export class QqBridgeCore extends ImessageBridgeCore {
                             headers,
                             body: JSON.stringify({ user_id: Number(acc.userOpenid) || acc.userOpenid, message: String(text) }),
                         }).catch(() => {});
-                    }
+                    });
                 }
                 return { ok: true };
             };
@@ -228,20 +216,22 @@ export class QqBridgeCore extends ImessageBridgeCore {
 
         const path = `/v2/users/${encodeURIComponent(acc.userOpenid)}`;
         async function send(body) {
-            const token = await self._token(acc);
-            const ctx = await self.s.get('qqReply');
-            if (ctx?.msgId && now() - ctx.at < PASSIVE_WINDOW_MS && (ctx.used || 0) < PASSIVE_MAX) {
-                const seq = (ctx.used || 0) + 1;
-                try {
-                    const r = await qqCall(token, 'POST', `${path}/messages`, { ...body, msg_id: ctx.msgId, msg_seq: seq });
-                    await self.s.put('qqReply', { ...ctx, used: seq });
-                    return r;
-                } catch (e) {
-                    if (!isPassiveExpired(e)) throw e;
-                    await self.s.put('qqReply', { ...ctx, used: PASSIVE_MAX });
+            return self._enqueueBubble(body?.content || '', async () => {
+                const token = await self._token(acc);
+                const ctx = await self.s.get('qqReply');
+                if (ctx?.msgId && now() - ctx.at < PASSIVE_WINDOW_MS && (ctx.used || 0) < PASSIVE_MAX) {
+                    const seq = (ctx.used || 0) + 1;
+                    try {
+                        const r = await qqCall(token, 'POST', `${path}/messages`, { ...body, msg_id: ctx.msgId, msg_seq: seq });
+                        await self.s.put('qqReply', { ...ctx, used: seq });
+                        return r;
+                    } catch (e) {
+                        if (!isPassiveExpired(e)) throw e;
+                        await self.s.put('qqReply', { ...ctx, used: PASSIVE_MAX });
+                    }
                 }
-            }
-            return qqCall(token, 'POST', `${path}/messages`, { ...body, msg_seq: Math.floor(Math.random() * 1e6) + 1 });
+                return qqCall(token, 'POST', `${path}/messages`, { ...body, msg_seq: Math.floor(Math.random() * 1e6) + 1 });
+            });
         }
 
         async function upload(fileType, extra) {
@@ -335,23 +325,28 @@ export class QqBridgeCore extends ImessageBridgeCore {
             }
 
             this._napcatCollector = [];
+            this._lastBubbleAt = 0;
             await this.s.put('qqReply', { msgId: m.id, at: now(), used: 0 });
             await this._enqueue([m]);
-
-            // 已連上反向 WebSocket 時交給後台排程器慢慢生成並逐條推送，不卡 webhook
-            if (this._wsClients && this._wsClients.size > 0) {
-                return { json: {} };
-            }
 
             if (!this._napcatCollector.length) {
                 const turn = ++this._napcatTurn;
                 await new Promise((r) => setTimeout(r, 2200));
                 if (turn === this._napcatTurn && !this._napcatCollector.length) {
-                    await this.s.put('lastUserAt', 0);
-                    await this.s.put('pendingSince', 0);
-                    try { await this.runOnce(); } catch {}
+                    const fn = this.flush || this._flush || this.tick || this._tick || this.onAlarm || this.alarm;
+                    if (typeof fn === 'function') {
+                        try { await fn.call(this); } catch {}
+                    }
                 }
             }
+
+            const httpUrl = this.env?.NAPCAT_HTTP_URL;
+            if (httpUrl && !/127\.0\.0\.1|localhost/i.test(httpUrl)) {
+                await (this._bubbleChain || Promise.resolve());
+                this._napcatCollector = [];
+                return { json: {} };
+            }
+
             if (this._napcatCollector.length) {
                 const replyText = this._napcatCollector.splice(0).join('\n');
                 return { json: { reply: replyText, auto_escape: false } };
@@ -374,10 +369,13 @@ export class QqBridgeCore extends ImessageBridgeCore {
             const next = { ...acc, userOpenid: m.openid, bindCode: '' };
             await this.s.put('acc', next);
             await this.s.put('qqReply', { msgId: m.id, at: now(), used: 0 });
-            await this._chanFor(next).sendText('绑定成功。现在可以直接和角色聊天了，发「/切换」换角色。').catch((e) => { this.lastWarn = { at: now(), text: `QQ 发送失败：${e?.message || e}` }; });
+            await this._chanFor(next).sendText('绑定成功。现在可以直接和角色聊天了，发「/切换」换角色。').catch((e) => {
+                this.lastWarn = { at: now(), text: `QQ 发送失败：${e?.message || e}` };
+            });
             return ack;
         }
         if (m.openid !== acc.userOpenid) return ack;
+        this._lastBubbleAt = 0;
         await this.s.put('qqReply', { msgId: m.id, at: now(), used: 0 });
         await this._enqueue([m]);
         return ack;
